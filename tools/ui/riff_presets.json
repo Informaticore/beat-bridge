@@ -1,0 +1,30 @@
+{
+  "presets": [
+    {
+      "name": "Bass Tight",
+      "steps": [
+        {"semitone_offset": 0, "velocity_percent": 115, "delay_ms": 0, "length_ms": 180},
+        {"semitone_offset": 7, "velocity_percent": 100, "delay_ms": 190, "length_ms": 170},
+        {"semitone_offset": 12, "velocity_percent": 95, "delay_ms": 380, "length_ms": 180}
+      ]
+    },
+    {
+      "name": "Guitar Chug",
+      "steps": [
+        {"semitone_offset": 0, "velocity_percent": 120, "delay_ms": 0, "length_ms": 130},
+        {"semitone_offset": 12, "velocity_percent": 100, "delay_ms": 130, "length_ms": 130},
+        {"semitone_offset": 7, "velocity_percent": 95, "delay_ms": 270, "length_ms": 130},
+        {"semitone_offset": 12, "velocity_percent": 92, "delay_ms": 400, "length_ms": 125}
+      ]
+    },
+    {
+      "name": "Synth Arp",
+      "steps": [
+        {"semitone_offset": 0, "velocity_percent": 105, "delay_ms": 0, "length_ms": 150},
+        {"semitone_offset": 7, "velocity_percent": 95, "delay_ms": 120, "length_ms": 140},
+        {"semitone_offset": 12, "velocity_percent": 95, "delay_ms": 240, "length_ms": 140},
+        {"semitone_offset": 19, "velocity_percent": 90, "delay_ms": 360, "length_ms": 150}
+      ]
+    }
+  ]
+}

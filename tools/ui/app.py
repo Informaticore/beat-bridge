@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import os
+import json
 import threading
 import time
+from pathlib import Path
 from statistics import median
-from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from dataclasses import dataclass, field
+from typing import Any, Dict, Optional, List
 
 import serial
 from serial.tools import list_ports
@@ -35,6 +37,16 @@ INSTRUMENT_NOTE_MAP: Dict[str, int] = {
     "Clap": 39,
     "Custom": -1,
 }
+PLAY_MODE_OPTIONS: Dict[str, str] = {
+    "0": "Single",
+    "1": "Riff",
+}
+QUANTIZE_OPTIONS: Dict[str, str] = {
+    "0": "1/8",
+    "1": "1/16",
+}
+RIFF_PRESETS_PATH = Path(__file__).with_name("riff_presets.json")
+MAX_RIFF_STEPS = 4
 
 
 @dataclass
@@ -46,6 +58,23 @@ class TriggerConfig:
     peak_ms: int = 8
     noteoff_ms: int = 20
     retrigger_ms: int = 35
+
+
+@dataclass
+class RiffStepConfig:
+    semitone_offset: int = 0
+    velocity_percent: int = 100
+    delay_ms: int = 0
+    length_ms: int = 160
+
+
+@dataclass
+class TriggerPerformanceConfig:
+    play_mode: int = 0
+    step_count: int = 3
+    steps: List[RiffStepConfig] = field(
+        default_factory=lambda: [RiffStepConfig() for _ in range(MAX_RIFF_STEPS)]
+    )
 
 
 trigger_configs: Dict[int, TriggerConfig] = {
@@ -63,6 +92,10 @@ trigger_instruments: Dict[int, str] = {
     4: "Crash",
 }
 
+trigger_performance_configs: Dict[int, TriggerPerformanceConfig] = {
+    i: TriggerPerformanceConfig() for i in range(NUM_TRIGGERS)
+}
+
 last_peak = {i: 0 for i in range(NUM_TRIGGERS)}
 last_velocity = {i: 0 for i in range(NUM_TRIGGERS)}
 last_trigger_time = {i: 0.0 for i in range(NUM_TRIGGERS)}
@@ -71,8 +104,9 @@ bpm_by_trigger: Dict[int, list[float]] = {i: [] for i in range(NUM_TRIGGERS)}
 bpm_last_hit_time: Dict[int, float] = {i: 0.0 for i in range(NUM_TRIGGERS)}
 bpm_source_trigger = 0
 current_bpm: Optional[float] = None
-has_unsaved_changes = False
-unsaved_change_keys: set[str] = set()
+quantize_mode = 0
+riff_presets: Dict[str, Dict[str, Any]] = {}
+trigger_selected_presets: Dict[int, str] = {i: "" for i in range(NUM_TRIGGERS)}
 
 serial_connection: Optional[serial.Serial] = None
 serial_thread: Optional[threading.Thread] = None
@@ -92,43 +126,24 @@ save_all_button: Optional[ui.button] = None
 save_all_badge: Optional[Any] = None
 connection_badge: Optional[Any] = None
 connection_detail_label: Optional[ui.label] = None
+quantize_select: Optional[ui.select] = None
 trigger_cards: Dict[int, Dict[str, Any]] = {}
 
 
 def refresh_save_button_state() -> None:
-    if save_all_button is None:
-        return
-
-    save_all_button.classes(remove="opacity-40")
-    if has_unsaved_changes:
-        change_count = len(unsaved_change_keys)
-        save_all_button.set_text("Änderungen hochladen")
-        save_all_button.props("color=green")
-        save_all_button.enable()
-        if save_all_badge is not None:
-            save_all_badge.set_text(str(change_count))
-            save_all_badge.set_visibility(True)
-    else:
-        save_all_button.set_text("Alles synchron")
-        save_all_button.props("color=grey-6")
-        save_all_button.classes(add="opacity-40")
-        save_all_button.disable()
-        if save_all_badge is not None:
-            save_all_badge.set_visibility(False)
+    return
 
 
 def mark_unsaved_changes(change_key: str) -> None:
-    global has_unsaved_changes
-    unsaved_change_keys.add(change_key)
-    has_unsaved_changes = True
-    refresh_save_button_state()
+    return
 
 
 def clear_unsaved_changes() -> None:
-    global has_unsaved_changes
-    unsaved_change_keys.clear()
-    has_unsaved_changes = False
-    refresh_save_button_state()
+    return
+
+
+def clear_unsaved_change(change_key: str) -> None:
+    return
 
 
 def set_status(text: str) -> None:
@@ -179,6 +194,28 @@ def list_serial_ports() -> Dict[str, str]:
     }
 
 
+def load_riff_presets() -> Dict[str, Dict[str, Any]]:
+    if not RIFF_PRESETS_PATH.exists():
+        return {}
+    try:
+        data = json.loads(RIFF_PRESETS_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    presets = data.get("presets", []) if isinstance(data, dict) else []
+    result: Dict[str, Dict[str, Any]] = {}
+    for item in presets:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name", "")).strip()
+        if not name:
+            continue
+        steps = item.get("steps")
+        if not isinstance(steps, list) or len(steps) == 0:
+            continue
+        result[name] = item
+    return result
+
+
 def parse_cfg(parts: list[str]) -> None:
     if len(parts) != 9:
         return
@@ -194,6 +231,33 @@ def parse_cfg(parts: list[str]) -> None:
         noteoff_ms=int(parts[7]),
         retrigger_ms=int(parts[8]),
     )
+
+
+def parse_rcfg(parts: list[str]) -> None:
+    if len(parts) != 4:
+        return
+    index = int(parts[1])
+    if index not in trigger_performance_configs:
+        return
+    config = trigger_performance_configs[index]
+    config.play_mode = int(parts[2])
+    config.step_count = int(parts[3])
+
+
+def parse_rstep(parts: list[str]) -> None:
+    if len(parts) != 7:
+        return
+    index = int(parts[1])
+    step_index = int(parts[2])
+    if index not in trigger_performance_configs:
+        return
+    if step_index < 0 or step_index >= MAX_RIFF_STEPS:
+        return
+    step = trigger_performance_configs[index].steps[step_index]
+    step.semitone_offset = int(parts[3])
+    step.velocity_percent = int(parts[4])
+    step.delay_ms = int(parts[5])
+    step.length_ms = int(parts[6])
 
 
 def parse_evt(parts: list[str]) -> None:
@@ -216,6 +280,18 @@ def parse_id(parts: list[str]) -> None:
         return
     if parts[1] == "BEATBRIDGE_FW":
         enqueue_status("Teensy identifiziert")
+
+
+def parse_perf(parts: list[str]) -> None:
+    global quantize_mode
+
+    if len(parts) != 2:
+        return
+
+    quantize = int(parts[1])
+    if quantize not in {0, 1}:
+        return
+    quantize_mode = quantize
 
 
 def serial_reader() -> None:
@@ -244,6 +320,12 @@ def serial_reader() -> None:
             parse_evt(parts)
         elif head == "ID":
             parse_id(parts)
+        elif head == "RCFG":
+            parse_rcfg(parts)
+        elif head == "RSTEP":
+            parse_rstep(parts)
+        elif head == "PERF":
+            parse_perf(parts)
         elif head == "READY":
             enqueue_status("Teensy bereit")
 
@@ -356,7 +438,6 @@ def set_trigger_instrument(index: int, instrument_name: Any) -> None:
 
     trigger_instruments[index] = instrument
     mapped_note = INSTRUMENT_NOTE_MAP.get(instrument, -1)
-    mark_unsaved_changes(f"{index}:instrument")
     if mapped_note < 0:
         return
 
@@ -367,7 +448,9 @@ def set_trigger_instrument(index: int, instrument_name: Any) -> None:
     if widgets is not None:
         widgets["note"].value = mapped_note
     trigger_configs[index].note = mapped_note
-    mark_unsaved_changes(f"{index}:note")
+    if serial_connection is not None:
+        apply_trigger(index)
+        set_status(f"Trigger {index}: Instrument live übertragen")
 
 
 def set_trigger_field(index: int, field_name: str, value: Any) -> None:
@@ -380,7 +463,64 @@ def set_trigger_field(index: int, field_name: str, value: Any) -> None:
         return
 
     setattr(config, field_name, new_value)
-    mark_unsaved_changes(f"{index}:{field_name}")
+    if serial_connection is not None:
+        apply_trigger(index)
+
+
+def set_trigger_play_mode(index: int, value: Any) -> None:
+    if value is None:
+        return
+    mode = int(value)
+    config = trigger_performance_configs[index]
+    if config.play_mode == mode:
+        return
+    config.play_mode = mode
+    if serial_connection is not None:
+        apply_trigger_performance(index)
+
+
+def set_quantize_mode(value: Any) -> None:
+    global quantize_mode
+
+    if value is None:
+        return
+    quantize = int(value)
+    if quantize == quantize_mode:
+        return
+
+    quantize_mode = quantize
+    if serial_connection is not None:
+        apply_performance_settings()
+        set_status("Quantize live übertragen")
+
+
+def apply_riff_preset_to_trigger(index: int, name: Any) -> None:
+    if name is None:
+        return
+    preset_name = str(name)
+    preset = riff_presets.get(preset_name)
+    if preset is None:
+        return
+
+    trigger_selected_presets[index] = preset_name
+    steps = preset.get("steps", [])
+    if not isinstance(steps, list) or len(steps) == 0:
+        return
+
+    perf = trigger_performance_configs[index]
+    perf.step_count = max(1, min(MAX_RIFF_STEPS, len(steps)))
+    for step_index in range(MAX_RIFF_STEPS):
+        if step_index < len(steps) and isinstance(steps[step_index], dict):
+            step_values = steps[step_index]
+            step = perf.steps[step_index]
+            step.semitone_offset = int(step_values.get("semitone_offset", 0))
+            step.velocity_percent = int(step_values.get("velocity_percent", 100))
+            step.delay_ms = int(step_values.get("delay_ms", 0))
+            step.length_ms = int(step_values.get("length_ms", 140))
+
+    if serial_connection is not None:
+        apply_trigger_performance(index)
+        set_status(f"Trigger {index}: Preset '{preset_name}' live übertragen")
 
 
 def connect_serial(selected_port: Optional[str]) -> bool:
@@ -465,16 +605,24 @@ def refresh_trigger_card_values() -> None:
         if not widgets:
             continue
 
-        if not has_unsaved_changes:
-            config = trigger_configs[index]
-            widgets["note"].value = config.note
-            widgets["channel"].value = config.channel
-            widgets["threshold"].value = config.threshold
-            widgets["release"].value = config.release
-            widgets["peak_ms"].value = config.peak_ms
-            widgets["noteoff_ms"].value = config.noteoff_ms
-            widgets["retrigger_ms"].value = config.retrigger_ms
-            widgets["instrument"].value = trigger_instruments[index]
+        config = trigger_configs[index]
+        perf = trigger_performance_configs[index]
+        widgets["note"].value = config.note
+        widgets["channel"].value = config.channel
+        widgets["threshold"].value = config.threshold
+        widgets["release"].value = config.release
+        widgets["peak_ms"].value = config.peak_ms
+        widgets["noteoff_ms"].value = config.noteoff_ms
+        widgets["retrigger_ms"].value = config.retrigger_ms
+        widgets["instrument"].value = trigger_instruments[index]
+        widgets["play_mode"].value = str(perf.play_mode)
+        if widgets.get("preset") is not None and trigger_selected_presets[index]:
+            widgets["preset"].value = trigger_selected_presets[index]
+        if widgets.get("preset") is not None:
+            if perf.play_mode == 1:
+                widgets["preset"].enable()
+            else:
+                widgets["preset"].disable()
         widgets["peak_label"].set_text(f"Peak: {last_peak[index]}")
         widgets["velocity_label"].set_text(f"Velocity: {last_velocity[index]}")
 
@@ -495,6 +643,8 @@ def refresh_trigger_card_values() -> None:
     if bpm_label is not None:
         bpm_text = "--" if current_bpm is None else f"{current_bpm:.1f}"
         bpm_label.set_text(f"BPM: {bpm_text}")
+    if quantize_select is not None:
+        quantize_select.value = str(quantize_mode)
 
 
 def apply_trigger(index: int) -> None:
@@ -507,16 +657,24 @@ def apply_trigger(index: int) -> None:
     send_command(command)
 
 
-def upload_all_changes() -> None:
-    if not has_unsaved_changes:
-        set_status("Keine Änderungen zum Hochladen")
-        return
+def apply_trigger_step(index: int, step_index: int) -> None:
+    step = trigger_performance_configs[index].steps[step_index]
+    command = (
+        f"RSTEP {index} {step_index} {step.semitone_offset} {step.velocity_percent} "
+        f"{step.delay_ms} {step.length_ms}"
+    )
+    send_command(command)
 
-    for index in range(NUM_TRIGGERS):
-        apply_trigger(index)
 
-    set_status("Änderungen auf Teensy übertragen")
-    clear_unsaved_changes()
+def apply_trigger_performance(index: int) -> None:
+    config = trigger_performance_configs[index]
+    send_command(f"RCFG {index} {config.play_mode} {config.step_count}")
+    for step_index in range(MAX_RIFF_STEPS):
+        apply_trigger_step(index, step_index)
+
+
+def apply_performance_settings() -> None:
+    send_command(f"PERF {quantize_mode}")
 
 
 def reset_defaults() -> None:
@@ -524,9 +682,16 @@ def reset_defaults() -> None:
     send_command("GET")
 
 
+riff_presets = load_riff_presets()
+if riff_presets:
+    first_preset = next(iter(riff_presets.keys()))
+    for index in range(NUM_TRIGGERS):
+        trigger_selected_presets[index] = first_preset
+
+
 @ui.page("/")
 def index_page() -> None:
-    global status_label, event_label, bpm_label, save_all_button, save_all_badge, connection_badge, connection_detail_label, trigger_cards
+    global status_label, event_label, bpm_label, connection_badge, connection_detail_label, quantize_select, trigger_cards
 
     trigger_cards = {}
     ui.dark_mode().enable()
@@ -540,12 +705,6 @@ def index_page() -> None:
             ui.label(f"Version {APP_VERSION}").classes("text-caption text-slate-400")
 
         with ui.row().classes("w-full items-center gap-2 flex-wrap"):
-            with ui.button(
-                "Alles synchron", on_click=upload_all_changes, icon="cloud_upload"
-            ).props("color=grey-6") as save_all_button:
-                save_all_badge = ui.badge("0").props("floating color=green")
-            save_all_button.classes(add="opacity-40")
-            save_all_button.disable()
             ui.button(
                 "Defaults laden", on_click=reset_defaults, icon="restart_alt"
             ).props("outline color=grey-5")
@@ -561,6 +720,14 @@ def index_page() -> None:
             ui.button("BPM Reset", on_click=reset_bpm, icon="timer_off").props(
                 "outline color=grey-5"
             )
+
+        with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+            ui.label("Quantize").classes("text-slate-300")
+            quantize_select = ui.select(
+                options=QUANTIZE_OPTIONS,
+                value=str(quantize_mode),
+                on_change=lambda e: set_quantize_mode(e.value),
+            ).classes("min-w-[140px] w-[160px]")
 
         with ui.row().classes("w-full items-center gap-3 flex-wrap"):
             connection_badge = ui.badge("Suche").props("color=blue")
@@ -585,6 +752,7 @@ def index_page() -> None:
     ):
         for index in range(NUM_TRIGGERS):
             config = trigger_configs[index]
+            perf = trigger_performance_configs[index]
             with ui.card().classes(
                 "w-full bg-slate-900 text-slate-100 border border-slate-800 rounded-lg shadow-lg transition-all p-3"
             ) as card:
@@ -599,6 +767,26 @@ def index_page() -> None:
                         label="Instrument",
                         on_change=lambda e, i=index: set_trigger_instrument(i, e.value),
                     ).classes("flex-1 min-w-0")
+                    play_mode = ui.select(
+                        options=PLAY_MODE_OPTIONS,
+                        value=str(perf.play_mode),
+                        label="Mode",
+                        on_change=lambda e, i=index: set_trigger_play_mode(i, e.value),
+                    ).classes("w-[140px]")
+                    preset = ui.select(
+                        options={name: name for name in riff_presets.keys()},
+                        value=(
+                            trigger_selected_presets[index]
+                            if trigger_selected_presets[index]
+                            else None
+                        ),
+                        label="Preset",
+                        on_change=lambda e, i=index: apply_riff_preset_to_trigger(
+                            i, e.value
+                        ),
+                    ).classes("w-[200px]")
+                    if perf.play_mode != 1:
+                        preset.disable()
 
                 with ui.row().classes("w-full justify-between"):
                     peak_label = ui.label("Peak: 0").classes(
@@ -689,6 +877,8 @@ def index_page() -> None:
                     "peak_label": peak_label,
                     "velocity_label": velocity_label,
                     "instrument": instrument,
+                    "play_mode": play_mode,
+                    "preset": preset,
                     "note": note,
                     "channel": channel,
                     "threshold": threshold,
@@ -703,7 +893,6 @@ def index_page() -> None:
     ui.timer(0.2, refresh_connection_state_ui)
 
     ensure_auto_connect_loop()
-    refresh_save_button_state()
 
 
 native_mode = os.getenv("DRUM_UI_NATIVE", "1") not in {"0", "false", "False"}
