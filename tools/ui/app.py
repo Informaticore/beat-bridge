@@ -760,19 +760,21 @@ def index_page() -> None:
                     "text-subtitle1 text-cyan-200 font-semibold"
                 )
 
-                with ui.row().classes("w-full items-end gap-2 flex-nowrap"):
+                with ui.row().classes("w-full items-end gap-2"):
                     instrument = ui.select(
                         options=list(INSTRUMENT_NOTE_MAP.keys()),
                         value=trigger_instruments[index],
                         label="Instrument",
                         on_change=lambda e, i=index: set_trigger_instrument(i, e.value),
-                    ).classes("flex-1 min-w-0")
+                    ).classes("w-full")
+
+                with ui.row().classes("w-full items-end gap-2 flex-wrap"):
                     play_mode = ui.select(
                         options=PLAY_MODE_OPTIONS,
                         value=str(perf.play_mode),
                         label="Mode",
                         on_change=lambda e, i=index: set_trigger_play_mode(i, e.value),
-                    ).classes("w-[140px]")
+                    ).classes("w-[120px]")
                     preset = ui.select(
                         options={name: name for name in riff_presets.keys()},
                         value=(
@@ -784,7 +786,7 @@ def index_page() -> None:
                         on_change=lambda e, i=index: apply_riff_preset_to_trigger(
                             i, e.value
                         ),
-                    ).classes("w-[200px]")
+                    ).classes("flex-1 min-w-[190px]")
                     if perf.play_mode != 1:
                         preset.disable()
 
