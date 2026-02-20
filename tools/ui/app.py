@@ -11,6 +11,14 @@ import serial
 from serial.tools import list_ports
 from nicegui import ui
 
+try:
+    from tools.ui.build_version import APP_VERSION
+except Exception:
+    try:
+        from build_version import APP_VERSION
+    except Exception:
+        APP_VERSION = os.getenv("APP_VERSION", "dev")
+
 NUM_TRIGGERS = 5
 EXPECTED_DEVICE_ID = "ID BEATBRIDGE_FW"
 TEENSY_USB_VID = 0x16C0
@@ -527,7 +535,9 @@ def index_page() -> None:
     with ui.column().classes(
         "w-full gap-3 p-3 bg-slate-900/90 rounded-xl border border-slate-800 shadow-2xl"
     ):
-        ui.label("BeatBridge").classes("text-h5 text-cyan-300 font-semibold")
+        with ui.column().classes("gap-0"):
+            ui.label("BeatBridge").classes("text-h5 text-cyan-300 font-semibold")
+            ui.label(f"Version {APP_VERSION}").classes("text-caption text-slate-400")
 
         with ui.row().classes("w-full items-center gap-2 flex-wrap"):
             with ui.button(
