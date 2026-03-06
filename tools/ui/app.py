@@ -47,6 +47,17 @@ QUANTIZE_OPTIONS: Dict[str, str] = {
 }
 RIFF_PRESETS_PATH = Path(__file__).with_name("riff_presets.json")
 MAX_RIFF_STEPS = 4
+BPM_TIMEOUT = 3.0
+BPM_MODE_OPTIONS: Dict[str, str] = {
+    "kick_snare": "Kick + Snare",
+    "all": "Alle Trigger",
+    "single": "Einzeln",
+}
+BPM_NOTE_DIVISION_OPTIONS: Dict[str, str] = {
+    "1": "1/4 Noten",
+    "2": "1/8 Noten",
+    "4": "1/16 Noten",
+}
 
 
 @dataclass
@@ -100,10 +111,13 @@ last_peak = {i: 0 for i in range(NUM_TRIGGERS)}
 last_velocity = {i: 0 for i in range(NUM_TRIGGERS)}
 last_trigger_time = {i: 0.0 for i in range(NUM_TRIGGERS)}
 event_counter = 0
-bpm_by_trigger: Dict[int, list[float]] = {i: [] for i in range(NUM_TRIGGERS)}
-bpm_last_hit_time: Dict[int, float] = {i: 0.0 for i in range(NUM_TRIGGERS)}
 bpm_source_trigger = 0
-current_bpm: Optional[float] = None
+bpm_mode = "kick_snare"
+bpm_note_division = 1
+bpm_estimates: list[float] = []
+bpm_prev_hit_time_global: float = 0.0
+bpm_last_any_hit_time: float = 0.0
+current_bpm: float = 0.0
 quantize_mode = 0
 riff_presets: Dict[str, Dict[str, Any]] = {}
 trigger_selected_presets: Dict[int, str] = {i: "" for i in range(NUM_TRIGGERS)}
@@ -384,12 +398,12 @@ def close_serial_connection() -> None:
 
 
 def reset_bpm() -> None:
-    global current_bpm
+    global current_bpm, bpm_estimates, bpm_prev_hit_time_global, bpm_last_any_hit_time
 
-    for index in range(NUM_TRIGGERS):
-        bpm_by_trigger[index] = []
-        bpm_last_hit_time[index] = 0.0
-    current_bpm = None
+    bpm_estimates.clear()
+    bpm_prev_hit_time_global = 0.0
+    bpm_last_any_hit_time = 0.0
+    current_bpm = 0.0
 
 
 def set_bpm_source(value: Any) -> None:
@@ -401,31 +415,58 @@ def set_bpm_source(value: Any) -> None:
     reset_bpm()
 
 
+def set_bpm_mode(value: Any) -> None:
+    global bpm_mode
+
+    if value is None:
+        return
+    bpm_mode = str(value)
+    reset_bpm()
+
+
+def set_bpm_note_division(value: Any) -> None:
+    global bpm_note_division
+
+    if value is None:
+        return
+    bpm_note_division = int(value)
+    reset_bpm()
+
+
+def _is_bpm_trigger(trigger_index: int) -> bool:
+    if bpm_mode == "all":
+        return True
+    if bpm_mode == "kick_snare":
+        return trigger_instruments.get(trigger_index, "") in ("Kick", "Snare")
+    return trigger_index == bpm_source_trigger
+
+
 def update_bpm(trigger_index: int, event_time: float) -> None:
-    global current_bpm
+    global current_bpm, bpm_prev_hit_time_global, bpm_last_any_hit_time
 
-    if trigger_index != bpm_source_trigger:
+    if not _is_bpm_trigger(trigger_index):
         return
 
-    last_time = bpm_last_hit_time[trigger_index]
-    bpm_last_hit_time[trigger_index] = event_time
-    if last_time <= 0:
+    bpm_last_any_hit_time = event_time
+    prev_time = bpm_prev_hit_time_global
+    bpm_prev_hit_time_global = event_time
+
+    if prev_time <= 0:
         return
 
-    interval = event_time - last_time
-    if interval < 0.18 or interval > 2.0:
+    interval = event_time - prev_time
+    if interval <= 0:
         return
 
-    bpm = 60.0 / interval
-    if bpm < 30.0 or bpm > 260.0:
+    bpm_candidate = (60.0 / interval) / bpm_note_division
+    if bpm_candidate < 30.0 or bpm_candidate > 260.0:
         return
 
-    history = bpm_by_trigger[trigger_index]
-    history.append(bpm)
-    if len(history) > 8:
-        history.pop(0)
+    bpm_estimates.append(bpm_candidate)
+    if len(bpm_estimates) > 8:
+        bpm_estimates.pop(0)
 
-    current_bpm = median(history)
+    current_bpm = median(bpm_estimates)
 
 
 def set_trigger_instrument(index: int, instrument_name: Any) -> None:
@@ -598,6 +639,16 @@ def ensure_auto_connect_loop() -> None:
     thread.start()
 
 
+def _apply_bpm_timeout() -> None:
+    global current_bpm, bpm_estimates, bpm_prev_hit_time_global, bpm_last_any_hit_time
+
+    if bpm_last_any_hit_time > 0 and time.time() - bpm_last_any_hit_time > BPM_TIMEOUT:
+        current_bpm = 0.0
+        bpm_estimates.clear()
+        bpm_prev_hit_time_global = 0.0
+        bpm_last_any_hit_time = 0.0
+
+
 def refresh_trigger_card_values() -> None:
     now = time.time()
     for index in range(NUM_TRIGGERS):
@@ -641,8 +692,8 @@ def refresh_trigger_card_values() -> None:
     if event_label is not None:
         event_label.set_text(f"Events empfangen: {event_counter}")
     if bpm_label is not None:
-        bpm_text = "--" if current_bpm is None else f"{current_bpm:.1f}"
-        bpm_label.set_text(f"BPM: {bpm_text}")
+        _apply_bpm_timeout()
+        bpm_label.set_text(f"BPM: {current_bpm:.1f}" if current_bpm > 0 else "BPM: 0")
     if quantize_select is not None:
         quantize_select.value = str(quantize_mode)
 
@@ -710,13 +761,26 @@ def index_page() -> None:
             ).props("outline color=grey-5")
 
         with ui.row().classes("w-full items-center gap-2 flex-wrap"):
-            bpm_options = {str(i): f"Trigger {i} (A{i})" for i in range(NUM_TRIGGERS)}
-            ui.label("BPM Quelle").classes("text-slate-300")
+            ui.label("BPM Modus").classes("text-slate-300")
+            bpm_mode_widget = ui.select(
+                options=BPM_MODE_OPTIONS,
+                value=bpm_mode,
+                on_change=lambda e: set_bpm_mode(e.value),
+            ).classes("min-w-[160px] w-[180px]")
+            with ui.row().classes("items-center gap-2").bind_visibility_from(
+                bpm_mode_widget, "value", backward=lambda v: v == "single"
+            ):
+                ui.select(
+                    options={str(i): f"Trigger {i} (A{i})" for i in range(NUM_TRIGGERS)},
+                    value=str(bpm_source_trigger),
+                    on_change=lambda e: set_bpm_source(e.value),
+                ).classes("min-w-[160px] w-[180px]")
+            ui.label("Note").classes("text-slate-300")
             ui.select(
-                options=bpm_options,
-                value=str(bpm_source_trigger),
-                on_change=lambda e: set_bpm_source(e.value),
-            ).classes("min-w-[240px] w-[260px]")
+                options=BPM_NOTE_DIVISION_OPTIONS,
+                value=str(bpm_note_division),
+                on_change=lambda e: set_bpm_note_division(e.value),
+            ).classes("min-w-[120px] w-[140px]")
             ui.button("BPM Reset", on_click=reset_bpm, icon="timer_off").props(
                 "outline color=grey-5"
             )
@@ -743,7 +807,7 @@ def index_page() -> None:
                 event_label = ui.label("Events empfangen: 0").classes(
                     "text-subtitle2 text-cyan-300 font-medium"
                 )
-                bpm_label = ui.label("BPM: --").classes(
+                bpm_label = ui.label("BPM: 0").classes(
                     "text-subtitle2 text-emerald-300 font-medium"
                 )
 
